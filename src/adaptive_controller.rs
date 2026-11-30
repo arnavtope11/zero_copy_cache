@@ -1,0 +1,723 @@
+//! Algorithm-independent adaptive pinning-budget controller.
+//!
+//! The controller deliberately does not know how segments are ranked.  It
+//! only proposes a target number of segments and waits for the existing ZCC
+//! reconciliation path to apply that target before evaluating the next
+//! interval.
+
+use crate::data_structures::CopyStatsSnapshot;
+use color_eyre::eyre::{ensure, Result};
+use std::time::{Duration, Instant};
+
+/// Configuration for the adaptive budget search.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdaptiveControllerConfig {
+    pub min_budget_segments: usize,
+    pub max_budget_segments: usize,
+    pub initial_probe_size: usize,
+    pub max_probe_size: usize,
+    pub initial_probe_interval: Duration,
+    pub max_probe_interval: Duration,
+    /// Absolute hit-rate deadband used for both probe directions.
+    pub hit_rate_threshold: f64,
+    pub min_samples: usize,
+}
+
+impl AdaptiveControllerConfig {
+    fn validate(&self, initial_budget_segments: usize) -> Result<()> {
+        ensure!(
+            self.min_budget_segments <= self.max_budget_segments,
+            "Minimum budget cannot exceed maximum budget"
+        );
+        ensure!(
+            (self.min_budget_segments..=self.max_budget_segments)
+                .contains(&initial_budget_segments),
+            "Initial budget must be within the configured budget bounds"
+        );
+        ensure!(
+            self.initial_probe_size > 0,
+            "Initial probe size must be nonzero"
+        );
+        ensure!(
+            self.initial_probe_size <= self.max_probe_size,
+            "Initial probe size cannot exceed maximum probe size"
+        );
+        ensure!(
+            !self.initial_probe_interval.is_zero(),
+            "Initial probe interval must be nonzero"
+        );
+        ensure!(
+            self.initial_probe_interval <= self.max_probe_interval,
+            "Initial probe interval cannot exceed maximum probe interval"
+        );
+        ensure!(
+            self.hit_rate_threshold.is_finite() && (0.0..=1.0).contains(&self.hit_rate_threshold),
+            "Hit-rate threshold must be a finite fraction in [0, 1]"
+        );
+        ensure!(self.min_samples > 0, "Minimum sample count must be nonzero");
+        Ok(())
+    }
+}
+
+/// The direction of a budget probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeDirection {
+    Up,
+    Down,
+}
+
+impl ProbeDirection {
+    fn opposite(self) -> Self {
+        match self {
+            Self::Up => Self::Down,
+            Self::Down => Self::Up,
+        }
+    }
+}
+
+/// Action emitted by the controller.  The caller applies the target through
+/// `ZeroCopyCache::set_target_segments`; the controller never pins memory
+/// itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControllerAction {
+    Wait,
+    Probe {
+        direction: ProbeDirection,
+        target_segments: usize,
+    },
+    Rollback {
+        target_segments: usize,
+    },
+}
+
+/// Observable controller phase, useful for logging and deterministic tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControllerState {
+    NeedBaseline,
+    Settled,
+    AwaitingUpwardProbe,
+    RollingBackUpwardProbe,
+    AwaitingDownwardProbe,
+    RollingBackDownwardProbe,
+    Backoff,
+}
+
+/// One completed measurement/reconciliation observation.
+///
+/// `stats` must be an interval delta, not a cumulative counter snapshot.
+/// `reconciliation_complete` must describe the target requested by the last
+/// controller action.  The actual count is recorded for observability; it is
+/// intentionally not assumed to equal the target because a policy may have
+/// fewer eligible segments than its budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControllerObservation {
+    pub now: Instant,
+    pub stats: CopyStatsSnapshot,
+    pub actual_pinned_segments: usize,
+    pub reconciliation_complete: bool,
+}
+
+impl ControllerObservation {
+    pub fn new(
+        now: Instant,
+        stats: CopyStatsSnapshot,
+        actual_pinned_segments: usize,
+        reconciliation_complete: bool,
+    ) -> Self {
+        Self {
+            now,
+            stats,
+            actual_pinned_segments,
+            reconciliation_complete,
+        }
+    }
+}
+
+/// Pure adaptive pinning-budget state machine.
+#[derive(Debug, Clone)]
+pub struct AdaptiveController {
+    config: AdaptiveControllerConfig,
+    state: ControllerState,
+    /// Direction to try first in the next probe cycle. The controller starts
+    /// by reducing memory and follows the direction of the most recent
+    /// accepted probe thereafter.
+    preferred_direction: ProbeDirection,
+    /// Direction selected at the start of the current two-sided cycle. This
+    /// distinguishes the first probe from its opposite-direction fallback.
+    first_probe_direction: Option<ProbeDirection>,
+    baseline_budget_segments: usize,
+    baseline_hit_rate: Option<f64>,
+    probe_target_segments: Option<usize>,
+    probe_size: usize,
+    probe_interval: Duration,
+    next_probe_at: Option<Instant>,
+    last_actual_pinned_segments: usize,
+}
+
+impl AdaptiveController {
+    pub fn new(config: AdaptiveControllerConfig, initial_budget_segments: usize) -> Result<Self> {
+        config.validate(initial_budget_segments)?;
+        Ok(Self {
+            config,
+            state: ControllerState::NeedBaseline,
+            preferred_direction: ProbeDirection::Down,
+            first_probe_direction: None,
+            baseline_budget_segments: initial_budget_segments,
+            baseline_hit_rate: None,
+            probe_target_segments: None,
+            probe_size: config.initial_probe_size,
+            probe_interval: config.initial_probe_interval,
+            next_probe_at: None,
+            last_actual_pinned_segments: 0,
+        })
+    }
+
+    pub fn config(&self) -> AdaptiveControllerConfig {
+        self.config
+    }
+
+    pub fn state(&self) -> ControllerState {
+        self.state
+    }
+
+    pub fn baseline_budget_segments(&self) -> usize {
+        self.baseline_budget_segments
+    }
+
+    pub fn baseline_hit_rate(&self) -> Option<f64> {
+        self.baseline_hit_rate
+    }
+
+    pub fn probe_size(&self) -> usize {
+        self.probe_size
+    }
+
+    pub fn probe_interval(&self) -> Duration {
+        self.probe_interval
+    }
+
+    pub fn next_probe_at(&self) -> Option<Instant> {
+        self.next_probe_at
+    }
+
+    pub fn last_actual_pinned_segments(&self) -> usize {
+        self.last_actual_pinned_segments
+    }
+
+    pub fn preferred_direction(&self) -> ProbeDirection {
+        self.preferred_direction
+    }
+
+    /// Reset probing after an independently confirmed workload change.  The
+    /// current accepted budget is retained, while a fresh baseline interval is
+    /// required before another probe is scheduled.
+    pub fn reset_after_workload_change(&mut self) {
+        self.state = ControllerState::NeedBaseline;
+        self.preferred_direction = ProbeDirection::Down;
+        self.first_probe_direction = None;
+        self.baseline_hit_rate = None;
+        self.probe_target_segments = None;
+        self.probe_size = self.config.initial_probe_size;
+        self.probe_interval = self.config.initial_probe_interval;
+        self.next_probe_at = None;
+    }
+
+    /// Consume one observation and return the next target-budget action.
+    pub fn step(&mut self, observation: ControllerObservation) -> ControllerAction {
+        self.last_actual_pinned_segments = observation.actual_pinned_segments;
+
+        match self.state {
+            ControllerState::NeedBaseline => self.consume_initial_baseline(observation),
+            ControllerState::Settled => self.consume_settled(observation),
+            ControllerState::AwaitingUpwardProbe => self.consume_upward_probe(observation),
+            ControllerState::RollingBackUpwardProbe => self.consume_upward_rollback(observation),
+            ControllerState::AwaitingDownwardProbe => self.consume_downward_probe(observation),
+            ControllerState::RollingBackDownwardProbe => {
+                self.consume_downward_rollback(observation)
+            }
+            ControllerState::Backoff => self.consume_backoff(observation),
+        }
+    }
+
+    fn consume_initial_baseline(&mut self, observation: ControllerObservation) -> ControllerAction {
+        let Some(hit_rate) = self.valid_hit_rate(&observation.stats) else {
+            return ControllerAction::Wait;
+        };
+        if !observation.reconciliation_complete {
+            return ControllerAction::Wait;
+        }
+
+        self.baseline_hit_rate = Some(hit_rate);
+        self.state = ControllerState::Settled;
+        self.next_probe_at = Some(observation.now + self.probe_interval);
+        ControllerAction::Wait
+    }
+
+    fn consume_settled(&mut self, observation: ControllerObservation) -> ControllerAction {
+        let Some(hit_rate) = self.valid_hit_rate(&observation.stats) else {
+            return ControllerAction::Wait;
+        };
+        if !observation.reconciliation_complete
+            || self
+                .next_probe_at
+                .is_some_and(|next_probe_at| observation.now < next_probe_at)
+        {
+            return ControllerAction::Wait;
+        }
+
+        // Use the latest settled interval as the baseline for the next probe.
+        // This lets the controller follow a gradual workload change without
+        // resetting the selected cache algorithm.
+        self.baseline_hit_rate = Some(hit_rate);
+        self.start_next_probe(observation.now)
+    }
+
+    fn consume_upward_probe(&mut self, observation: ControllerObservation) -> ControllerAction {
+        let Some(hit_rate) = self.valid_hit_rate(&observation.stats) else {
+            return ControllerAction::Wait;
+        };
+        if !observation.reconciliation_complete {
+            return ControllerAction::Wait;
+        }
+
+        let baseline_hit_rate = self
+            .baseline_hit_rate
+            .expect("upward probe requires a baseline hit rate");
+        let target_segments = self
+            .probe_target_segments
+            .expect("upward probe requires a target budget");
+        if hit_rate - baseline_hit_rate >= self.config.hit_rate_threshold {
+            self.baseline_budget_segments = target_segments;
+            self.baseline_hit_rate = Some(hit_rate);
+            self.probe_target_segments = None;
+            self.preferred_direction = ProbeDirection::Up;
+            self.reset_probe_after_acceptance(observation.now);
+            ControllerAction::Wait
+        } else {
+            self.state = ControllerState::RollingBackUpwardProbe;
+            ControllerAction::Rollback {
+                target_segments: self.baseline_budget_segments,
+            }
+        }
+    }
+
+    fn consume_upward_rollback(&mut self, observation: ControllerObservation) -> ControllerAction {
+        if !observation.reconciliation_complete {
+            return ControllerAction::Wait;
+        }
+
+        if self.first_probe_direction == Some(ProbeDirection::Up) {
+            if let Some(target_segments) = self.downward_target() {
+                self.probe_target_segments = Some(target_segments);
+                self.state = ControllerState::AwaitingDownwardProbe;
+                return ControllerAction::Probe {
+                    direction: ProbeDirection::Down,
+                    target_segments,
+                };
+            }
+        }
+
+        self.enter_plateau(observation.now);
+        ControllerAction::Wait
+    }
+
+    fn consume_downward_probe(&mut self, observation: ControllerObservation) -> ControllerAction {
+        let Some(hit_rate) = self.valid_hit_rate(&observation.stats) else {
+            return ControllerAction::Wait;
+        };
+        if !observation.reconciliation_complete {
+            return ControllerAction::Wait;
+        }
+
+        let baseline_hit_rate = self
+            .baseline_hit_rate
+            .expect("downward probe requires a baseline hit rate");
+        let target_segments = self
+            .probe_target_segments
+            .expect("downward probe requires a target budget");
+        let hit_rate_loss = baseline_hit_rate - hit_rate;
+        if hit_rate_loss <= self.config.hit_rate_threshold {
+            self.baseline_budget_segments = target_segments;
+            self.baseline_hit_rate = Some(hit_rate);
+            self.probe_target_segments = None;
+            self.preferred_direction = ProbeDirection::Down;
+            self.reset_probe_after_acceptance(observation.now);
+            ControllerAction::Wait
+        } else {
+            self.state = ControllerState::RollingBackDownwardProbe;
+            ControllerAction::Rollback {
+                target_segments: self.baseline_budget_segments,
+            }
+        }
+    }
+
+    fn consume_downward_rollback(
+        &mut self,
+        observation: ControllerObservation,
+    ) -> ControllerAction {
+        if !observation.reconciliation_complete {
+            return ControllerAction::Wait;
+        }
+        if self.first_probe_direction == Some(ProbeDirection::Down) {
+            if let Some(target_segments) = self.upward_target() {
+                self.probe_target_segments = Some(target_segments);
+                self.state = ControllerState::AwaitingUpwardProbe;
+                return ControllerAction::Probe {
+                    direction: ProbeDirection::Up,
+                    target_segments,
+                };
+            }
+        }
+
+        self.enter_plateau(observation.now);
+        ControllerAction::Wait
+    }
+
+    fn consume_backoff(&mut self, observation: ControllerObservation) -> ControllerAction {
+        let Some(hit_rate) = self.valid_hit_rate(&observation.stats) else {
+            return ControllerAction::Wait;
+        };
+        if !observation.reconciliation_complete
+            || self
+                .next_probe_at
+                .is_some_and(|next_probe_at| observation.now < next_probe_at)
+        {
+            return ControllerAction::Wait;
+        }
+        self.baseline_hit_rate = Some(hit_rate);
+        self.start_next_probe(observation.now)
+    }
+
+    fn valid_hit_rate(&self, stats: &CopyStatsSnapshot) -> Option<f64> {
+        if stats.eligible_count == 0 || stats.eligible_count < self.config.min_samples {
+            return None;
+        }
+        Some(stats.zero_copy_hit_count as f64 / stats.eligible_count as f64)
+    }
+
+    fn start_next_probe(&mut self, now: Instant) -> ControllerAction {
+        self.first_probe_direction = None;
+        for direction in [
+            self.preferred_direction,
+            self.preferred_direction.opposite(),
+        ] {
+            let target_segments = match direction {
+                ProbeDirection::Up => self.upward_target(),
+                ProbeDirection::Down => self.downward_target(),
+            };
+            if let Some(target_segments) = target_segments {
+                self.first_probe_direction = Some(direction);
+                self.probe_target_segments = Some(target_segments);
+                self.state = match direction {
+                    ProbeDirection::Up => ControllerState::AwaitingUpwardProbe,
+                    ProbeDirection::Down => ControllerState::AwaitingDownwardProbe,
+                };
+                return ControllerAction::Probe {
+                    direction,
+                    target_segments,
+                };
+            }
+        }
+        self.enter_plateau(now);
+        ControllerAction::Wait
+    }
+
+    fn upward_target(&self) -> Option<usize> {
+        self.baseline_budget_segments
+            .checked_add(self.probe_size)
+            .filter(|target| *target <= self.config.max_budget_segments)
+    }
+
+    fn downward_target(&self) -> Option<usize> {
+        self.baseline_budget_segments
+            .checked_sub(self.probe_size)
+            .filter(|target| *target >= self.config.min_budget_segments)
+    }
+
+    fn reset_probe_after_acceptance(&mut self, now: Instant) {
+        self.probe_size = self.config.initial_probe_size;
+        self.probe_interval = self.config.initial_probe_interval;
+        self.state = ControllerState::Settled;
+        self.next_probe_at = Some(now + self.probe_interval);
+    }
+
+    fn enter_plateau(&mut self, now: Instant) {
+        self.probe_target_segments = None;
+        self.probe_size = self
+            .probe_size
+            .saturating_mul(2)
+            .min(self.config.max_probe_size);
+        self.probe_interval = self
+            .probe_interval
+            .checked_mul(2)
+            .unwrap_or(self.config.max_probe_interval)
+            .min(self.config.max_probe_interval);
+        self.state = ControllerState::Backoff;
+        self.next_probe_at = Some(now + self.probe_interval);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> AdaptiveControllerConfig {
+        AdaptiveControllerConfig {
+            min_budget_segments: 1,
+            max_budget_segments: 10,
+            initial_probe_size: 2,
+            max_probe_size: 8,
+            initial_probe_interval: Duration::from_secs(1),
+            max_probe_interval: Duration::from_secs(8),
+            hit_rate_threshold: 0.05,
+            min_samples: 10,
+        }
+    }
+
+    fn observation(
+        now: Instant,
+        hits: usize,
+        actual_pinned_segments: usize,
+        reconciliation_complete: bool,
+    ) -> ControllerObservation {
+        ControllerObservation::new(
+            now,
+            CopyStatsSnapshot {
+                eligible_count: 100,
+                zero_copy_hit_count: hits,
+                ..CopyStatsSnapshot::default()
+            },
+            actual_pinned_segments,
+            reconciliation_complete,
+        )
+    }
+
+    #[test]
+    fn starts_downward_and_accepts_downward_probe() {
+        let base = Instant::now();
+        let mut controller = AdaptiveController::new(config(), 8).unwrap();
+
+        assert_eq!(
+            controller.step(observation(base, 80, 8, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(1), 80, 8, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Down,
+                target_segments: 6,
+            }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(2), 79, 6, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.baseline_budget_segments(), 6);
+        assert_eq!(controller.preferred_direction(), ProbeDirection::Down);
+        assert_eq!(controller.probe_size(), 2);
+        assert_eq!(controller.probe_interval(), Duration::from_secs(1));
+        assert_eq!(controller.state(), ControllerState::Settled);
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(3), 79, 6, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Down,
+                target_segments: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn uses_upward_probe_when_downward_boundary_is_unavailable() {
+        let base = Instant::now();
+        let mut controller = AdaptiveController::new(config(), 1).unwrap();
+
+        controller.step(observation(base, 50, 1, true));
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(1), 50, 1, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Up,
+                target_segments: 3,
+            }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(2), 60, 3, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.preferred_direction(), ProbeDirection::Up);
+    }
+
+    #[test]
+    fn failed_downward_probe_rolls_back_then_tests_upward_probe() {
+        let base = Instant::now();
+        let mut controller = AdaptiveController::new(config(), 8).unwrap();
+        controller.step(observation(base, 80, 8, true));
+        assert!(matches!(
+            controller.step(observation(base + Duration::from_secs(1), 80, 8, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Down,
+                target_segments: 6
+            }
+        ));
+
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(2), 60, 6, true)),
+            ControllerAction::Rollback { target_segments: 8 }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(3), 80, 8, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Up,
+                target_segments: 10,
+            }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(4), 90, 10, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.preferred_direction(), ProbeDirection::Up);
+    }
+
+    #[test]
+    fn failed_upward_probe_rolls_back_then_accepts_downward_probe() {
+        let base = Instant::now();
+        let mut controller = AdaptiveController::new(config(), 1).unwrap();
+
+        controller.step(observation(base, 50, 1, true));
+        controller.step(observation(base + Duration::from_secs(1), 50, 1, true));
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(2), 60, 3, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.preferred_direction(), ProbeDirection::Up);
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(3), 60, 3, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Up,
+                target_segments: 5,
+            }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(4), 61, 5, true)),
+            ControllerAction::Rollback { target_segments: 3 }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(5), 60, 3, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Down,
+                target_segments: 1,
+            }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(6), 59, 1, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.preferred_direction(), ProbeDirection::Down);
+    }
+
+    #[test]
+    fn accepts_downward_probe_when_loss_is_within_threshold() {
+        let base = Instant::now();
+        let mut controller = AdaptiveController::new(config(), 8).unwrap();
+        controller.step(observation(base, 80, 8, true));
+        controller.step(observation(base + Duration::from_secs(1), 80, 8, true));
+
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(2), 79, 6, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.baseline_budget_segments(), 6);
+        assert_eq!(controller.preferred_direction(), ProbeDirection::Down);
+        assert_eq!(controller.state(), ControllerState::Settled);
+    }
+
+    #[test]
+    fn rejected_both_sides_double_probe_and_interval() {
+        let base = Instant::now();
+        let mut controller = AdaptiveController::new(config(), 4).unwrap();
+        controller.step(observation(base, 50, 4, true));
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(1), 50, 4, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Down,
+                target_segments: 2,
+            }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(2), 40, 2, true)),
+            ControllerAction::Rollback { target_segments: 4 }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(3), 50, 4, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Up,
+                target_segments: 6,
+            }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(4), 40, 6, true)),
+            ControllerAction::Rollback { target_segments: 4 }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(5), 50, 4, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.state(), ControllerState::Backoff);
+        assert_eq!(controller.probe_size(), 4);
+        assert_eq!(controller.probe_interval(), Duration::from_secs(2));
+
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(7), 50, 4, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Up,
+                target_segments: 8,
+            }
+        );
+    }
+
+    #[test]
+    fn workload_reset_restores_probe_parameters_and_requires_new_baseline() {
+        let base = Instant::now();
+        let mut controller = AdaptiveController::new(config(), 8).unwrap();
+        controller.step(observation(base, 80, 8, true));
+        controller.step(observation(base + Duration::from_secs(1), 80, 8, true));
+        controller.step(observation(base + Duration::from_secs(2), 60, 6, true));
+        controller.step(observation(base + Duration::from_secs(3), 80, 8, true));
+        controller.step(observation(base + Duration::from_secs(4), 90, 10, true));
+        assert_eq!(controller.preferred_direction(), ProbeDirection::Up);
+
+        controller.reset_after_workload_change();
+        assert_eq!(controller.state(), ControllerState::NeedBaseline);
+        assert_eq!(controller.probe_size(), 2);
+        assert_eq!(controller.probe_interval(), Duration::from_secs(1));
+        assert_eq!(controller.baseline_budget_segments(), 10);
+        assert_eq!(controller.preferred_direction(), ProbeDirection::Down);
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(5), 70, 10, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.state(), ControllerState::Settled);
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(6), 70, 10, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Down,
+                target_segments: 8,
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_or_unreconciled_intervals_do_not_trigger_actions() {
+        let base = Instant::now();
+        let mut controller = AdaptiveController::new(config(), 4).unwrap();
+        let mut invalid = observation(base, 50, 4, true);
+        invalid.stats.eligible_count = 9;
+        assert_eq!(controller.step(invalid), ControllerAction::Wait);
+        assert_eq!(controller.state(), ControllerState::NeedBaseline);
+
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(1), 50, 4, false)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.state(), ControllerState::NeedBaseline);
+    }
+}

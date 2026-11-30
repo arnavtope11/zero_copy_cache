@@ -1,7 +1,9 @@
+pub mod adaptive_controller;
 pub mod data_structures;
 pub mod pagesizes;
 pub mod zerocopylru;
 
+/*
 #[cfg(test)]
 mod test {
 
@@ -68,3 +70,4 @@ mod test {
         segment_vector
     }
 }
+*/

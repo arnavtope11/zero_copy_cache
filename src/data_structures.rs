@@ -1,6 +1,10 @@
 extern crate core_affinity;
 
 use super::pagesizes;
+use crate::adaptive_controller::{
+    AdaptiveController, AdaptiveControllerConfig, ControllerAction, ControllerObservation,
+    ControllerState,
+};
 use color_eyre::eyre::{bail, ensure, Result};
 use core_affinity::CoreId;
 use std::{
@@ -10,42 +14,134 @@ use std::{
     thread::sleep,
     time::Instant,
 };
-// global stats collection
-#[cfg(feature = "statscollection")]
+// Shared statistics are compiled independently of the optional logging feature.
+// Runtime collection is enabled when adaptive control or stats logging is enabled.
 use once_cell::sync::Lazy;
-#[cfg(feature = "statscollection")]
 pub static COPY_STATS: Lazy<Mutex<CopyStats>> = Lazy::new(|| {
     let stats = CopyStats::default();
     Mutex::new(stats)
 });
 
-#[cfg(feature = "statscollection")]
 #[derive(Debug, PartialEq, Eq, Clone, Default)]
 pub struct CopyStats {
+    eligible_count: usize,
     lock_contention_count: usize,
+    pinning_transition_count: usize,
     zero_copy_miss_count: usize,
     zero_copy_hit_count: usize,
+    copied_count: usize,
+    unmanaged_count: usize,
 }
 
-#[cfg(feature = "statscollection")]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+pub struct CopyStatsSnapshot {
+    pub eligible_count: usize,
+    pub zero_copy_hit_count: usize,
+    pub zero_copy_miss_count: usize,
+    pub copied_count: usize,
+    pub lock_contention_count: usize,
+    pub pinning_transition_count: usize,
+    pub unmanaged_count: usize,
+}
+
+impl CopyStatsSnapshot {
+    /// Return the counters accumulated since an earlier cumulative snapshot.
+    pub fn delta_since(&self, previous: &Self) -> Self {
+        Self {
+            eligible_count: self.eligible_count.saturating_sub(previous.eligible_count),
+            zero_copy_hit_count: self
+                .zero_copy_hit_count
+                .saturating_sub(previous.zero_copy_hit_count),
+            zero_copy_miss_count: self
+                .zero_copy_miss_count
+                .saturating_sub(previous.zero_copy_miss_count),
+            copied_count: self.copied_count.saturating_sub(previous.copied_count),
+            lock_contention_count: self
+                .lock_contention_count
+                .saturating_sub(previous.lock_contention_count),
+            pinning_transition_count: self
+                .pinning_transition_count
+                .saturating_sub(previous.pinning_transition_count),
+            unmanaged_count: self
+                .unmanaged_count
+                .saturating_sub(previous.unmanaged_count),
+        }
+    }
+}
+
 impl CopyStats {
     pub fn reset(&mut self) {
+        self.eligible_count = 0;
         self.lock_contention_count = 0;
+        self.pinning_transition_count = 0;
         self.zero_copy_miss_count = 0;
         self.zero_copy_hit_count = 0;
+        self.copied_count = 0;
+        self.unmanaged_count = 0;
+    }
+
+    pub fn snapshot(&self) -> CopyStatsSnapshot {
+        CopyStatsSnapshot {
+            eligible_count: self.eligible_count,
+            zero_copy_hit_count: self.zero_copy_hit_count,
+            zero_copy_miss_count: self.zero_copy_miss_count,
+            copied_count: self.copied_count,
+            lock_contention_count: self.lock_contention_count,
+            pinning_transition_count: self.pinning_transition_count,
+            unmanaged_count: self.unmanaged_count,
+        }
+    }
+
+    pub fn snapshot_and_reset(&mut self) -> CopyStatsSnapshot {
+        let snapshot = self.snapshot();
+        self.reset();
+        snapshot
+    }
+
+    pub fn eligible(&mut self) {
+        self.eligible_count += 1;
     }
 
     pub fn lock_contention(&mut self) {
         self.lock_contention_count += 1;
+        self.copied_count += 1;
+    }
+
+    pub fn pinning_transition(&mut self) {
+        self.pinning_transition_count += 1;
+        self.copied_count += 1;
     }
 
     pub fn zero_copy_miss(&mut self) {
         self.zero_copy_miss_count += 1;
+        self.copied_count += 1;
     }
 
     pub fn zero_copy_hit(&mut self) {
         self.zero_copy_hit_count += 1;
     }
+
+    pub fn unmanaged(&mut self) {
+        self.unmanaged_count += 1;
+        self.copied_count += 1;
+    }
+}
+
+/// Take a cumulative copy of the current counters without resetting them.
+pub fn snapshot_copy_stats() -> CopyStatsSnapshot {
+    COPY_STATS.lock().expect("copy stats poisoned").snapshot()
+}
+
+/// Explicitly reset the current counters and return the values that were reset.
+///
+/// Normal consumers should prefer `snapshot_copy_stats()` and
+/// `CopyStatsSnapshot::delta_since()` so logging and adaptive control can use
+/// independent intervals without competing over a reset.
+pub fn take_copy_stats_snapshot() -> CopyStatsSnapshot {
+    COPY_STATS
+        .lock()
+        .expect("copy stats poisoned")
+        .snapshot_and_reset()
 }
 
 pub const PIN_UNPIN_CORE: usize = 3;
@@ -83,6 +179,10 @@ where
     fn new(limit: usize) -> Self
     where
         Self: Sized;
+    /// Returns the current target number of segments.
+    fn limit(&self) -> usize;
+    /// Changes the target number of segments returned by this policy.
+    fn set_limit(&mut self, limit: usize);
     /// Returns (up to) top n segments that should be pinned.
     fn return_top_segments_to_pin(&self) -> HashSet<(Slab::SlabId, usize)>;
     /// Inserts given slab id and returns slab id to evict, if necessary.
@@ -124,6 +224,14 @@ where
             limit,
             current_pinned_list: HashSet::default(),
         }
+    }
+
+    fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
     }
 
     fn return_top_segments_to_pin(&self) -> HashSet<(Slab::SlabId, usize)> {
@@ -174,6 +282,14 @@ where
             timestamps: HashMap::default(),
             current_pinned_list: HashSet::default(),
         }
+    }
+
+    fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
     }
 
     fn return_top_segments_to_pin(&self) -> HashSet<(Slab::SlabId, usize)> {
@@ -251,6 +367,14 @@ where
         }
     }
 
+    fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
     fn return_top_segments_to_pin(&self) -> HashSet<(Slab::SlabId, usize)> {
         unimplemented!();
     }
@@ -304,6 +428,14 @@ where
         }
     }
 
+    fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
     fn return_top_segments_to_pin(&self) -> HashSet<(Slab::SlabId, usize)> {
         unimplemented!();
     }
@@ -354,6 +486,14 @@ where
             access_counts: HashMap::default(),
             current_pinned_list: HashSet::default(),
         }
+    }
+
+    fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
     }
 
     fn return_top_segments_to_pin(&self) -> HashSet<(Slab::SlabId, usize)> {
@@ -569,6 +709,8 @@ where
     segment_size: usize,
     /// Whether no algorithm (=vanilla cornflakes) version
     no_algorithm: bool,
+    /// Whether request-path statistics are currently collected.
+    collect_stats: bool,
     /// Whether to pin on demand,
     pub pin_on_demand: bool,
     /// Time to sleep between pins in pin-unpin thread.
@@ -590,6 +732,13 @@ where
     priv_info: Slab::PrivateInfo,
     /// Whether to record pinning map and where to record to.
     record_pinning_map: Option<String>,
+    /// Optional adaptive budget controller owned by the reconciliation thread.
+    adaptive_controller: Option<AdaptiveController>,
+    /// Cumulative statistics snapshot used as the controller's interval start.
+    adaptive_last_copy_stats: CopyStatsSnapshot,
+    /// Set after a target action until reconciliation and one fresh interval
+    /// have completed.
+    adaptive_wait_for_fresh_interval: bool,
 }
 
 impl<Slab, CB> Clone for ZeroCopyCache<Slab, CB>
@@ -602,6 +751,7 @@ where
             pinning_limit: self.pinning_limit.clone(),
             segment_size: self.segment_size.clone(),
             no_algorithm: self.no_algorithm,
+            collect_stats: self.collect_stats,
             pin_on_demand: self.pin_on_demand,
             sleep_duration: self.sleep_duration.clone(),
             cache_builder: self.cache_builder.clone(),
@@ -612,6 +762,9 @@ where
             page_cache_1gb: self.page_cache_1gb.clone(),
             priv_info: self.priv_info.clone(),
             record_pinning_map: self.record_pinning_map.clone(),
+            adaptive_controller: self.adaptive_controller.clone(),
+            adaptive_last_copy_stats: self.adaptive_last_copy_stats,
+            adaptive_wait_for_fresh_interval: self.adaptive_wait_for_fresh_interval,
         }
     }
 }
@@ -631,6 +784,7 @@ where
         pin_on_demand: bool,
         no_algorithm: bool,
         sleep_duration: std::time::Duration,
+        collect_stats: bool,
         priv_info: Slab::PrivateInfo,
         record_pinning_map: Option<String>,
     ) -> Result<Self> {
@@ -658,6 +812,7 @@ where
             segment_size,
             pin_on_demand,
             no_algorithm,
+            collect_stats,
             sleep_duration,
             cache_builder: Arc::new(Mutex::new(CacheBuilder::new(pinning_limit / segment_size))),
             initial_pinning_mappings: HashMap::default(),
@@ -667,11 +822,194 @@ where
             page_cache_1gb: HashMap::default(),
             priv_info,
             record_pinning_map,
+            adaptive_controller: None,
+            adaptive_last_copy_stats: CopyStatsSnapshot::default(),
+            adaptive_wait_for_fresh_interval: false,
         })
+    }
+
+    pub fn collect_stats(&self) -> bool {
+        self.collect_stats
     }
 
     pub fn pin_on_demand(&self) -> bool {
         self.pin_on_demand
+    }
+
+    /// Returns the maximum target budget in whole ZCC segments.
+    pub fn max_target_segments(&self) -> Result<usize> {
+        ensure!(
+            self.segment_size > 0,
+            "Segment size must be greater than zero"
+        );
+        Ok(self.pinning_limit / self.segment_size)
+    }
+
+    /// Returns the cache algorithm's current target budget in segments.
+    pub fn target_segments(&self) -> usize {
+        self.cache_builder
+            .lock()
+            .expect("Could not lock cache builder")
+            .limit()
+    }
+
+    /// Changes the cache algorithm's target budget in whole segments.
+    ///
+    /// This only changes the desired set returned by the selected cache
+    /// policy. The existing reconciliation path remains responsible for
+    /// registering and unregistering memory, so callers must wait for that
+    /// path before treating the target as physically pinned.
+    pub fn set_target_segments(&self, target_segments: usize) -> Result<()> {
+        let max_target_segments = self.max_target_segments()?;
+        ensure!(
+            target_segments <= max_target_segments,
+            "Target segment budget {} exceeds configured maximum {}",
+            target_segments,
+            max_target_segments
+        );
+
+        self.cache_builder
+            .lock()
+            .expect("Could not lock cache builder")
+            .set_limit(target_segments);
+        Ok(())
+    }
+
+    /// Returns a snapshot of the segments physically pinned after the last
+    /// reconciliation pass.
+    pub fn actual_pinned_segments(&self) -> HashSet<(Slab::SlabId, usize)> {
+        self.cache_builder
+            .lock()
+            .expect("Could not lock cache builder")
+            .current_pinned_segments()
+            .clone()
+    }
+
+    /// Returns the number of segments in the physically pinned snapshot.
+    pub fn actual_pinned_segment_count(&self) -> usize {
+        self.actual_pinned_segments().len()
+    }
+
+    /// Returns whether an adaptive budget controller is configured.
+    pub fn adaptive_enabled(&self) -> bool {
+        self.adaptive_controller.is_some()
+    }
+
+    /// Configure the adaptive controller for the existing reconciliation
+    /// thread. Target changes remain owned by `update_pinned_list()`.
+    pub fn enable_adaptive_controller(&mut self, config: AdaptiveControllerConfig) -> Result<()> {
+        ensure!(
+            !self.no_algorithm && !self.pin_on_demand,
+            "Adaptive controller requires a normal cache algorithm and background reconciliation"
+        );
+        ensure!(
+            self.collect_stats,
+            "Adaptive controller requires request-path statistics collection"
+        );
+        let initial_budget_segments = self.target_segments();
+        self.adaptive_controller = Some(AdaptiveController::new(config, initial_budget_segments)?);
+        self.adaptive_last_copy_stats = snapshot_copy_stats();
+        self.adaptive_wait_for_fresh_interval = true;
+        tracing::info!(
+            initial_budget_segments,
+            "Enabled adaptive zero copy cache controller"
+        );
+        Ok(())
+    }
+
+    /// Run one controller step after a reconciliation pass. After a target
+    /// action, the next reconciliation pass only establishes a fresh stats
+    /// baseline; the following pass evaluates the new target's interval.
+    fn run_adaptive_controller(&mut self, now: Instant) -> Result<()> {
+        if self.adaptive_controller.is_none() {
+            return Ok(());
+        }
+
+        if self.adaptive_wait_for_fresh_interval {
+            self.adaptive_last_copy_stats = snapshot_copy_stats();
+            self.adaptive_wait_for_fresh_interval = false;
+            return Ok(());
+        }
+
+        let controller_state = self
+            .adaptive_controller
+            .as_ref()
+            .expect("adaptive controller disappeared")
+            .state();
+        if matches!(
+            controller_state,
+            ControllerState::Settled | ControllerState::Backoff
+        ) && self
+            .adaptive_controller
+            .as_ref()
+            .and_then(|controller| controller.next_probe_at())
+            .is_some_and(|next_probe_at| now < next_probe_at)
+        {
+            return Ok(());
+        }
+
+        let current_copy_stats = snapshot_copy_stats();
+        let interval_stats = current_copy_stats.delta_since(&self.adaptive_last_copy_stats);
+        let observation = ControllerObservation::new(
+            now,
+            interval_stats,
+            self.actual_pinned_segment_count(),
+            true,
+        );
+        let preferred_direction = self
+            .adaptive_controller
+            .as_ref()
+            .expect("adaptive controller disappeared")
+            .preferred_direction();
+        let interval_hit_rate = if interval_stats.eligible_count == 0 {
+            0.0
+        } else {
+            interval_stats.zero_copy_hit_count as f64 / interval_stats.eligible_count as f64
+        };
+        tracing::info!(
+            ?controller_state,
+            ?preferred_direction,
+            ?interval_stats,
+            interval_hit_rate,
+            actual_pinned_segments = observation.actual_pinned_segments,
+            target_segments = self.target_segments(),
+            "Adaptive ZCC interval"
+        );
+        let action = self
+            .adaptive_controller
+            .as_mut()
+            .expect("adaptive controller disappeared")
+            .step(observation);
+        self.adaptive_last_copy_stats = current_copy_stats;
+
+        match action {
+            ControllerAction::Wait => {}
+            ControllerAction::Probe {
+                direction,
+                target_segments,
+            } => {
+                self.set_target_segments(target_segments)?;
+                self.adaptive_wait_for_fresh_interval = true;
+                tracing::info!(
+                    ?direction,
+                    ?preferred_direction,
+                    target_segments,
+                    actual_pinned_segments = self.actual_pinned_segment_count(),
+                    "Adaptive ZCC budget probe"
+                );
+            }
+            ControllerAction::Rollback { target_segments } => {
+                self.set_target_segments(target_segments)?;
+                self.adaptive_wait_for_fresh_interval = true;
+                tracing::info!(
+                    ?preferred_direction,
+                    target_segments,
+                    actual_pinned_segments = self.actual_pinned_segment_count(),
+                    "Adaptive ZCC budget rollback"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Returns current data pinned. Assumes all segments are the same sixe.
@@ -805,6 +1143,7 @@ where
         let start = std::time::Instant::now();
         loop {
             self.update_pinned_list(&priv_info, start.elapsed(), &mut writer)?;
+            self.run_adaptive_controller(Instant::now())?;
             sleep(self.sleep_duration);
         }
     }
@@ -987,7 +1326,7 @@ where
                         //tracing::info!("locked_segment.1 == {:?}", locked_segment.1);
                         return Ok(None);
                     }
-                },
+                }
                 None => {
                     tracing::error!("Segment ID: {:?} Not found", eviction_id);
                 }
@@ -1034,6 +1373,10 @@ where
         if self.no_alg() {
             return self.get_io_info_no_alg(buf);
         }
+        if self.collect_stats {
+            let mut copy_stats = COPY_STATS.lock().unwrap();
+            copy_stats.eligible();
+        }
         match self.get_segment_id(buf) {
             Some(segment_id) => {
                 tracing::debug!("IO was in segment: {:?}", segment_id);
@@ -1057,18 +1400,16 @@ where
                                 if mutex.2 {
                                     // we think this case should never occur
                                     // TODO: refactor code to remove this
-                                    #[cfg(feature = "stats_collection")]
-                                    {
+                                    if self.collect_stats {
                                         let mut copy_stats = COPY_STATS.lock().unwrap();
-                                        copy_stats.lock_contention();
+                                        copy_stats.pinning_transition();
                                     }
                                     return Ok(None);
                                 }
                                 // return segment id and io info to caller
                                 let slab_id = segment_id.0;
 
-                                #[cfg(feature = "stats_collection")]
-                                {
+                                if self.collect_stats {
                                     let mut copy_stats = COPY_STATS.lock().unwrap();
                                     copy_stats.zero_copy_hit();
                                 }
@@ -1077,8 +1418,7 @@ where
                             } else {
                                 tracing::debug!("Segment {:?} not pinned", segment_id);
 
-                                #[cfg(feature = "stats_collection")]
-                                {
+                                if self.collect_stats {
                                     let mut copy_stats = COPY_STATS.lock().unwrap();
                                     copy_stats.zero_copy_miss();
                                 }
@@ -1089,8 +1429,7 @@ where
                         } else {
                             tracing::debug!("Not able to get lock for segment {:?}", segment_id);
 
-                            #[cfg(feature = "stats_collection")]
-                            {
+                            if self.collect_stats {
                                 let mut copy_stats = COPY_STATS.lock().unwrap();
                                 copy_stats.lock_contention();
                             }
@@ -1101,11 +1440,19 @@ where
                     None => {
                         // memory not managed by us
                         tracing::info!("Memory not managed by us");
+                        if self.collect_stats {
+                            let mut copy_stats = COPY_STATS.lock().unwrap();
+                            copy_stats.unmanaged();
+                        }
                         return Ok(None);
                     }
                 }
             }
             None => {
+                if self.collect_stats {
+                    let mut copy_stats = COPY_STATS.lock().unwrap();
+                    copy_stats.unmanaged();
+                }
                 return Ok(None);
             }
         };
