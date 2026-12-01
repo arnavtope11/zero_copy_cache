@@ -961,6 +961,11 @@ where
             .as_ref()
             .expect("adaptive controller disappeared")
             .preferred_direction();
+        let current_hit_rate_threshold = self
+            .adaptive_controller
+            .as_ref()
+            .expect("adaptive controller disappeared")
+            .current_hit_rate_threshold();
         let interval_hit_rate = if interval_stats.eligible_count == 0 {
             0.0
         } else {
@@ -971,6 +976,7 @@ where
             ?preferred_direction,
             ?interval_stats,
             interval_hit_rate,
+            current_hit_rate_threshold,
             actual_pinned_segments = observation.actual_pinned_segments,
             target_segments = self.target_segments(),
             "Adaptive ZCC interval"
@@ -993,6 +999,7 @@ where
                 tracing::info!(
                     ?direction,
                     ?preferred_direction,
+                    current_hit_rate_threshold,
                     target_segments,
                     actual_pinned_segments = self.actual_pinned_segment_count(),
                     "Adaptive ZCC budget probe"
@@ -1003,6 +1010,7 @@ where
                 self.adaptive_wait_for_fresh_interval = true;
                 tracing::info!(
                     ?preferred_direction,
+                    current_hit_rate_threshold,
                     target_segments,
                     actual_pinned_segments = self.actual_pinned_segment_count(),
                     "Adaptive ZCC budget rollback"
