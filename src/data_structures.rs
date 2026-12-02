@@ -1492,18 +1492,18 @@ where
                         if let Ok(ref mut mutex) = lock {
                             if mutex.0.is_pinned() {
                                 tracing::debug!("Segment {:?} pinned", segment_id);
-                                // increment IO count
-                                mutex.1 += 1;
                                 // Checking for pinned segment
                                 if mutex.2 {
-                                    // we think this case should never occur
-                                    // TODO: refactor code to remove this
                                     if self.collect_stats {
                                         let mut copy_stats = COPY_STATS.lock().unwrap();
                                         copy_stats.pinning_transition();
                                     }
                                     return Ok(None);
                                 }
+                                // Count only requests that will use the zero-copy segment.
+                                // A segment in transition falls back to copying and must not
+                                // leave an active-I/O reference behind.
+                                mutex.1 += 1;
                                 // return segment id and io info to caller
                                 let slab_id = segment_id.0;
 
