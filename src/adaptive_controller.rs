@@ -247,7 +247,7 @@ impl AdaptiveController {
     pub fn step(&mut self, observation: ControllerObservation) -> ControllerAction {
         self.last_actual_pinned_segments = observation.actual_pinned_segments;
 
-        match self.state {
+        let action = match self.state {
             ControllerState::NeedBaseline => self.consume_initial_baseline(observation),
             ControllerState::Settled => self.consume_settled(observation),
             ControllerState::AwaitingUpwardProbe => self.consume_upward_probe(observation),
@@ -257,7 +257,22 @@ impl AdaptiveController {
                 self.consume_downward_rollback(observation)
             }
             ControllerState::Backoff => self.consume_backoff(observation),
-        }
+        };
+
+        tracing::debug!(
+            state_after = ?self.state,
+            ?action,
+            baseline_budget_segments = self.baseline_budget_segments,
+            baseline_hit_rate = ?self.baseline_hit_rate,
+            probe_target_segments = ?self.probe_target_segments,
+            probe_size = self.probe_size,
+            current_hit_rate_threshold = self.current_hit_rate_threshold,
+            probe_interval = ?self.probe_interval,
+            next_probe_at = ?self.next_probe_at,
+            "Adaptive controller decision"
+        );
+
+        action
     }
 
     fn consume_initial_baseline(&mut self, observation: ControllerObservation) -> ControllerAction {
