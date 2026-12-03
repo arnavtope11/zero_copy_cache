@@ -914,7 +914,7 @@ where
             initial_budget_segments,
             "Enabled adaptive zero copy cache controller"
         );
-        tracing::info!(
+        tracing::debug!(
             ?config,
             initial_budget_segments,
             target_segments = self.target_segments(),
@@ -937,7 +937,7 @@ where
             .as_ref()
             .expect("adaptive controller disappeared")
             .state();
-        tracing::info!(
+        tracing::debug!(
             ?now,
             ?controller_state,
             wait_for_fresh_interval = self.adaptive_wait_for_fresh_interval,
@@ -948,7 +948,7 @@ where
 
         if self.adaptive_wait_for_fresh_interval {
             self.adaptive_last_copy_stats = snapshot_copy_stats();
-            tracing::info!("Adaptive ZCC warm-up pass; recording fresh statistics baseline");
+            tracing::debug!("Adaptive ZCC warm-up pass; recording fresh statistics baseline");
             self.adaptive_wait_for_fresh_interval = false;
             return Ok(());
         }
@@ -963,7 +963,7 @@ where
             ControllerState::Settled | ControllerState::Backoff
         ) && next_probe_at.is_some_and(|next_probe_at| now < next_probe_at)
         {
-            tracing::info!(
+            tracing::debug!(
                 ?controller_state,
                 ?now,
                 ?next_probe_at,
@@ -995,7 +995,7 @@ where
         } else {
             interval_stats.zero_copy_hit_count as f64 / interval_stats.eligible_count as f64
         };
-        tracing::info!(
+        tracing::debug!(
             ?controller_state,
             ?preferred_direction,
             ?interval_stats,
@@ -1014,7 +1014,7 @@ where
 
         match action {
             ControllerAction::Wait => {
-                tracing::info!(
+                tracing::debug!(
                     ?controller_state,
                     state_after = ?self
                         .adaptive_controller
@@ -1029,7 +1029,7 @@ where
                 target_segments,
             } => {
                 let previous_target_segments = self.target_segments();
-                tracing::info!(
+                tracing::debug!(
                     ?direction,
                     previous_target_segments,
                     target_segments,
@@ -1045,7 +1045,7 @@ where
                     actual_pinned_segments = self.actual_pinned_segment_count(),
                     "Adaptive ZCC budget probe"
                 );
-                tracing::info!(
+                tracing::debug!(
                     ?direction,
                     target_segments = self.target_segments(),
                     actual_pinned_segments = self.actual_pinned_segment_count(),
@@ -1054,7 +1054,7 @@ where
             }
             ControllerAction::Rollback { target_segments } => {
                 let previous_target_segments = self.target_segments();
-                tracing::info!(
+                tracing::debug!(
                     previous_target_segments,
                     target_segments,
                     "Adaptive ZCC applying rollback target"
@@ -1068,7 +1068,7 @@ where
                     actual_pinned_segments = self.actual_pinned_segment_count(),
                     "Adaptive ZCC budget rollback"
                 );
-                tracing::info!(
+                tracing::debug!(
                     target_segments = self.target_segments(),
                     actual_pinned_segments = self.actual_pinned_segment_count(),
                     "Adaptive ZCC rollback target recorded; waiting for reconciliation"
@@ -1091,13 +1091,13 @@ where
         id: &(Slab::SlabId, usize),
         priv_info: &Slab::PrivateInfo,
     ) -> Result<Slab::IOInfo> {
-        tracing::info!(segment_id = ?id, "Registering ZCC segment");
+        tracing::debug!(segment_id = ?id, "Registering ZCC segment");
         let segment = self.segments.get(id);
         match segment {
             Some(extracted_segment) => {
                 let mut locked_segment = extracted_segment.lock().unwrap();
                 locked_segment.0.register(priv_info);
-                tracing::info!(segment_id = ?id, "Registered ZCC segment");
+                tracing::debug!(segment_id = ?id, "Registered ZCC segment");
                 return Ok(locked_segment.0.get_io_info());
             }
             None => {
@@ -1107,7 +1107,7 @@ where
     }
 
     fn unpin_segment(&mut self, id: &(Slab::SlabId, usize)) -> Result<()> {
-        tracing::info!(segment_id = ?id, "Preparing to unregister ZCC segment");
+        tracing::debug!(segment_id = ?id, "Preparing to unregister ZCC segment");
         let segment = self.segments.get(id);
         match segment {
             Some(extracted_segment) => {
@@ -1116,7 +1116,7 @@ where
                     let mut locked_segment = extracted_segment.lock().unwrap();
                     locked_segment.2 = true;
                     if locked_segment.1 == 0 {
-                        tracing::info!(
+                        tracing::debug!(
                             segment_id = ?id,
                             "Active I/O drained; unregistering ZCC segment"
                         );
@@ -1125,7 +1125,7 @@ where
                         break;
                     }
                     if !logged_wait {
-                        tracing::info!(
+                        tracing::debug!(
                             segment_id = ?id,
                             active_io = locked_segment.1,
                             "Waiting for active I/O before unregistering ZCC segment"
@@ -1135,7 +1135,7 @@ where
                 }
             }
             None => {
-                tracing::info!(segment_id = ?id, "Cannot unregister missing ZCC segment");
+                tracing::debug!(segment_id = ?id, "Cannot unregister missing ZCC segment");
             }
         }
         Ok(())
@@ -1221,21 +1221,21 @@ where
         let mut reconciliation_pass = 0u64;
         loop {
             reconciliation_pass += 1;
-            tracing::info!(
+            tracing::debug!(
                 pass = reconciliation_pass,
                 target_segments = self.target_segments(),
                 actual_pinned_segments = self.actual_pinned_segment_count(),
                 "Starting ZCC reconciliation pass"
             );
             self.update_pinned_list(&priv_info, start.elapsed(), &mut writer)?;
-            tracing::info!(
+            tracing::debug!(
                 pass = reconciliation_pass,
                 target_segments = self.target_segments(),
                 actual_pinned_segments = self.actual_pinned_segment_count(),
                 "Finished ZCC reconciliation pass"
             );
             self.run_adaptive_controller(Instant::now())?;
-            tracing::info!(
+            tracing::debug!(
                 pass = reconciliation_pass,
                 target_segments = self.target_segments(),
                 actual_pinned_segments = self.actual_pinned_segment_count(),

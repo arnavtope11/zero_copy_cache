@@ -259,7 +259,7 @@ impl AdaptiveController {
             ControllerState::Backoff => self.consume_backoff(observation),
         };
 
-        tracing::info!(
+        tracing::debug!(
             state_after = ?self.state,
             ?action,
             baseline_budget_segments = self.baseline_budget_segments,
