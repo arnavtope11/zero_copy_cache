@@ -286,7 +286,16 @@ impl AdaptiveController {
             return ControllerAction::Wait;
         }
 
-        // Use the latest settled interval as the baseline for the next probe.
+        // Do not probe while the settled hit rate is still moving.
+        if self.baseline_hit_rate.is_some_and(|baseline| {
+            (hit_rate - baseline).abs() > self.config.baseline_hit_rate_threshold
+        }) {
+            self.baseline_hit_rate = Some(hit_rate);
+            self.next_probe_at = Some(observation.now + self.probe_interval);
+            return ControllerAction::Wait;
+        }
+
+        // Use the latest stable interval as the baseline for the next probe.
         // This lets the controller follow a gradual workload change without
         // resetting the selected cache algorithm.
         self.baseline_hit_rate = Some(hit_rate);
@@ -326,6 +335,12 @@ impl AdaptiveController {
         if !observation.reconciliation_complete {
             return ControllerAction::Wait;
         }
+        let Some(hit_rate) = self.valid_hit_rate(&observation.stats) else {
+            return ControllerAction::Wait;
+        };
+        // Refresh the accepted-budget baseline after the rollback before
+        // trying the opposite direction or entering backoff.
+        self.baseline_hit_rate = Some(hit_rate);
 
         if self.first_probe_direction == Some(ProbeDirection::Up) {
             if let Some(target_segments) = self.downward_target() {
@@ -379,6 +394,12 @@ impl AdaptiveController {
         if !observation.reconciliation_complete {
             return ControllerAction::Wait;
         }
+        let Some(hit_rate) = self.valid_hit_rate(&observation.stats) else {
+            return ControllerAction::Wait;
+        };
+        // Refresh the accepted-budget baseline after the rollback before
+        // trying the opposite direction or entering backoff.
+        self.baseline_hit_rate = Some(hit_rate);
         if self.first_probe_direction == Some(ProbeDirection::Down) {
             if let Some(target_segments) = self.upward_target() {
                 self.probe_target_segments = Some(target_segments);
@@ -405,6 +426,15 @@ impl AdaptiveController {
         {
             return ControllerAction::Wait;
         }
+
+        if self.baseline_hit_rate.is_some_and(|baseline| {
+            (hit_rate - baseline).abs() > self.config.baseline_hit_rate_threshold
+        }) {
+            self.baseline_hit_rate = Some(hit_rate);
+            self.next_probe_at = Some(observation.now + self.probe_interval);
+            return ControllerAction::Wait;
+        }
+
         self.baseline_hit_rate = Some(hit_rate);
         self.start_next_probe(observation.now)
     }
@@ -554,6 +584,34 @@ mod tests {
     }
 
     #[test]
+    fn settled_waits_for_a_stable_hit_rate_before_probing() {
+        let base = Instant::now();
+        let mut controller = AdaptiveController::new(config(), 8).unwrap();
+
+        assert_eq!(
+            controller.step(observation(base, 50, 8, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(1), 70, 8, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.baseline_hit_rate(), Some(0.70));
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(2), 80, 8, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.baseline_hit_rate(), Some(0.80));
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(3), 82, 8, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Down,
+                target_segments: 6,
+            }
+        );
+    }
+
+    #[test]
     fn uses_upward_probe_when_downward_boundary_is_unavailable() {
         let base = Instant::now();
         let mut controller = AdaptiveController::new(config(), 1).unwrap();
@@ -591,12 +649,13 @@ mod tests {
             ControllerAction::Rollback { target_segments: 8 }
         );
         assert_eq!(
-            controller.step(observation(base + Duration::from_secs(3), 80, 8, true)),
+            controller.step(observation(base + Duration::from_secs(3), 79, 8, true)),
             ControllerAction::Probe {
                 direction: ProbeDirection::Up,
                 target_segments: 10,
             }
         );
+        assert_eq!(controller.baseline_hit_rate(), Some(0.79));
         assert_eq!(
             controller.step(observation(base + Duration::from_secs(4), 90, 10, true)),
             ControllerAction::Wait
@@ -674,26 +733,60 @@ mod tests {
             ControllerAction::Rollback { target_segments: 4 }
         );
         assert_eq!(
-            controller.step(observation(base + Duration::from_secs(3), 50, 4, true)),
+            controller.step(observation(base + Duration::from_secs(3), 49, 4, true)),
             ControllerAction::Probe {
                 direction: ProbeDirection::Up,
                 target_segments: 6,
             }
         );
         assert_eq!(
-            controller.step(observation(base + Duration::from_secs(4), 40, 6, true)),
+            controller.step(observation(base + Duration::from_secs(4), 49, 6, true)),
             ControllerAction::Rollback { target_segments: 4 }
         );
         assert_eq!(
-            controller.step(observation(base + Duration::from_secs(5), 50, 4, true)),
+            controller.step(observation(base + Duration::from_secs(5), 48, 4, true)),
             ControllerAction::Wait
         );
+        assert_eq!(controller.baseline_hit_rate(), Some(0.48));
         assert_eq!(controller.state(), ControllerState::Backoff);
         assert_eq!(controller.probe_size(), 4);
         assert_eq!(controller.probe_interval(), Duration::from_secs(2));
 
         assert_eq!(
             controller.step(observation(base + Duration::from_secs(7), 50, 4, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Up,
+                target_segments: 8,
+            }
+        );
+    }
+
+    #[test]
+    fn backoff_waits_for_stability_using_the_configured_threshold() {
+        let base = Instant::now();
+        let mut controller = AdaptiveController::new(config(), 4).unwrap();
+        controller.step(observation(base, 50, 4, true));
+        controller.step(observation(base + Duration::from_secs(1), 50, 4, true));
+        controller.step(observation(base + Duration::from_secs(2), 40, 2, true));
+        controller.step(observation(base + Duration::from_secs(3), 49, 4, true));
+        controller.step(observation(base + Duration::from_secs(4), 49, 6, true));
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(5), 48, 4, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.state(), ControllerState::Backoff);
+        assert_eq!(controller.current_hit_rate_threshold(), 0.1);
+
+        // The seven-point movement is larger than the configured five-point
+        // stability band, even though it is smaller than the scaled probe
+        // criterion. The wider probe must therefore be deferred.
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(7), 55, 4, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.baseline_hit_rate(), Some(0.55));
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(9), 58, 4, true)),
             ControllerAction::Probe {
                 direction: ProbeDirection::Up,
                 target_segments: 8,
