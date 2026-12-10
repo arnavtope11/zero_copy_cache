@@ -732,6 +732,9 @@ where
     priv_info: Slab::PrivateInfo,
     /// Whether to record pinning map and where to record to.
     record_pinning_map: Option<String>,
+    /// Whether to record one physical pinning snapshot after each
+    /// reconciliation pass and where to record it.
+    record_pinned_memory_stats: Option<String>,
     /// Optional adaptive budget controller owned by the reconciliation thread.
     adaptive_controller: Option<AdaptiveController>,
     /// Cumulative statistics snapshot used as the controller's interval start.
@@ -762,6 +765,7 @@ where
             page_cache_1gb: self.page_cache_1gb.clone(),
             priv_info: self.priv_info.clone(),
             record_pinning_map: self.record_pinning_map.clone(),
+            record_pinned_memory_stats: self.record_pinned_memory_stats.clone(),
             adaptive_controller: self.adaptive_controller.clone(),
             adaptive_last_copy_stats: self.adaptive_last_copy_stats,
             adaptive_wait_for_fresh_interval: self.adaptive_wait_for_fresh_interval,
@@ -787,6 +791,7 @@ where
         collect_stats: bool,
         priv_info: Slab::PrivateInfo,
         record_pinning_map: Option<String>,
+        record_pinned_memory_stats: Option<String>,
     ) -> Result<Self> {
         ensure!(
             segment_size <= pinning_limit,
@@ -822,6 +827,7 @@ where
             page_cache_1gb: HashMap::default(),
             priv_info,
             record_pinning_map,
+            record_pinned_memory_stats,
             adaptive_controller: None,
             adaptive_last_copy_stats: CopyStatsSnapshot::default(),
             adaptive_wait_for_fresh_interval: false,
@@ -1148,9 +1154,52 @@ where
             w.flush()?;
             writer = Some(w);
         }
+        let mut memory_stats_writer: Option<csv::Writer<std::fs::File>> = None;
+        let mut previous_memory_stats = CopyStatsSnapshot::default();
+        if let Some(f) = self.record_pinned_memory_stats.clone() {
+            let mut w = csv::Writer::from_path(f)?;
+            w.write_record(&[
+                "elapsed_ms",
+                "actual_pinned_segments",
+                "target_segments",
+                "max_target_segments",
+                "eligible_count",
+                "zero_copy_hit_count",
+                "zero_copy_miss_count",
+                "copied_count",
+                "lock_contention_count",
+                "pinning_transition_count",
+                "unmanaged_count",
+            ])?;
+            w.flush()?;
+            previous_memory_stats = snapshot_copy_stats();
+            memory_stats_writer = Some(w);
+        }
         let start = std::time::Instant::now();
+        let max_target_segments = self.max_target_segments()?;
         loop {
             self.update_pinned_list(&priv_info, start.elapsed(), &mut writer)?;
+            if let Some(ref mut csv_writer) = memory_stats_writer {
+                let current_memory_stats = snapshot_copy_stats();
+                let interval_memory_stats =
+                    current_memory_stats.delta_since(&previous_memory_stats);
+                let row = vec![
+                    (start.elapsed().as_secs_f64() * 1000.0).to_string(),
+                    self.actual_pinned_segment_count().to_string(),
+                    self.target_segments().to_string(),
+                    max_target_segments.to_string(),
+                    interval_memory_stats.eligible_count.to_string(),
+                    interval_memory_stats.zero_copy_hit_count.to_string(),
+                    interval_memory_stats.zero_copy_miss_count.to_string(),
+                    interval_memory_stats.copied_count.to_string(),
+                    interval_memory_stats.lock_contention_count.to_string(),
+                    interval_memory_stats.pinning_transition_count.to_string(),
+                    interval_memory_stats.unmanaged_count.to_string(),
+                ];
+                csv_writer.write_record(row.iter())?;
+                csv_writer.flush()?;
+                previous_memory_stats = current_memory_stats;
+            }
             self.run_adaptive_controller(Instant::now())?;
             sleep(self.sleep_duration);
         }
