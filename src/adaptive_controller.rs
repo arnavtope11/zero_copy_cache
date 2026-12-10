@@ -516,14 +516,23 @@ impl AdaptiveController {
 
     fn enter_plateau(&mut self, now: Instant) {
         self.probe_target_segments = None;
-        let next_probe_size = self
-            .probe_size
-            .saturating_mul(2)
-            .min(self.config.max_probe_size);
-        if next_probe_size > self.probe_size {
-            self.current_hit_rate_threshold =
-                self.current_hit_rate_threshold * next_probe_size as f64 / self.probe_size as f64;
-            self.probe_size = next_probe_size;
+        if self.probe_size >= self.config.max_probe_size {
+            // A failed maximum-scale cycle should not trap the search at the
+            // coarsest probe forever. Return to the initial scale so a later
+            // cycle can revisit smaller intermediate budget changes.
+            self.probe_size = self.config.initial_probe_size;
+            self.current_hit_rate_threshold = self.config.baseline_hit_rate_threshold;
+        } else {
+            let next_probe_size = self
+                .probe_size
+                .saturating_mul(2)
+                .min(self.config.max_probe_size);
+            if next_probe_size > self.probe_size {
+                self.current_hit_rate_threshold = self.current_hit_rate_threshold
+                    * next_probe_size as f64
+                    / self.probe_size as f64;
+                self.probe_size = next_probe_size;
+            }
         }
         self.probe_interval = self
             .probe_interval
@@ -825,6 +834,85 @@ mod tests {
             ControllerAction::Probe {
                 direction: ProbeDirection::Up,
                 target_segments: 8,
+            }
+        );
+    }
+
+    #[test]
+    fn failed_maximum_probe_cycle_wraps_to_initial_scale() {
+        let base = Instant::now();
+        let mut plateau_config = config();
+        plateau_config.max_probe_size = 4;
+        let mut controller = AdaptiveController::new(plateau_config, 5).unwrap();
+
+        controller.step(observation(base, 50, 5, true));
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(1), 50, 5, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Down,
+                target_segments: 3,
+            }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(2), 40, 3, true)),
+            ControllerAction::Rollback { target_segments: 5 }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(3), 50, 5, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Up,
+                target_segments: 7,
+            }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(4), 50, 7, true)),
+            ControllerAction::Rollback { target_segments: 5 }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(5), 50, 5, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.probe_size(), 4);
+        assert_eq!(controller.probe_interval(), Duration::from_secs(2));
+
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(7), 50, 5, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Down,
+                target_segments: 1,
+            }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(8), 39, 1, true)),
+            ControllerAction::Rollback { target_segments: 5 }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(9), 50, 5, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Up,
+                target_segments: 9,
+            }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(10), 50, 9, true)),
+            ControllerAction::Rollback { target_segments: 5 }
+        );
+
+        // The maximum-size cycle failed in both directions. Wrap the probe
+        // scale and threshold, but retain the longer backoff interval.
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(11), 50, 5, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.probe_size(), 2);
+        assert_eq!(controller.current_hit_rate_threshold(), 0.05);
+        assert_eq!(controller.probe_interval(), Duration::from_secs(4));
+
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(15), 50, 5, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Down,
+                target_segments: 3,
             }
         );
     }
