@@ -338,12 +338,18 @@ impl AdaptiveController {
         let Some(hit_rate) = self.valid_hit_rate(&observation.stats) else {
             return ControllerAction::Wait;
         };
-        // Refresh the accepted-budget baseline after the rollback before
-        // trying the opposite direction or entering backoff.
-        self.baseline_hit_rate = Some(hit_rate);
-
         if self.first_probe_direction == Some(ProbeDirection::Up) {
             if let Some(target_segments) = self.downward_target() {
+                // This is the first failed probe in the cycle. Compare the
+                // restored-budget interval with the pre-probe baseline before
+                // launching the opposite-direction candidate.
+                let unstable = self.baseline_hit_rate.is_some_and(|baseline| {
+                    (hit_rate - baseline).abs() > self.config.baseline_hit_rate_threshold
+                });
+                self.baseline_hit_rate = Some(hit_rate);
+                if unstable {
+                    return ControllerAction::Wait;
+                }
                 self.probe_target_segments = Some(target_segments);
                 self.state = ControllerState::AwaitingDownwardProbe;
                 return ControllerAction::Probe {
@@ -353,6 +359,10 @@ impl AdaptiveController {
             }
         }
 
+        // Both directions have already been tested, or the opposite
+        // direction is unavailable at a boundary. Refresh the baseline and
+        // let Backoff perform the next stability check before probing again.
+        self.baseline_hit_rate = Some(hit_rate);
         self.enter_plateau(observation.now);
         ControllerAction::Wait
     }
@@ -397,11 +407,18 @@ impl AdaptiveController {
         let Some(hit_rate) = self.valid_hit_rate(&observation.stats) else {
             return ControllerAction::Wait;
         };
-        // Refresh the accepted-budget baseline after the rollback before
-        // trying the opposite direction or entering backoff.
-        self.baseline_hit_rate = Some(hit_rate);
         if self.first_probe_direction == Some(ProbeDirection::Down) {
             if let Some(target_segments) = self.upward_target() {
+                // This is the first failed probe in the cycle. Compare the
+                // restored-budget interval with the pre-probe baseline before
+                // launching the opposite-direction candidate.
+                let unstable = self.baseline_hit_rate.is_some_and(|baseline| {
+                    (hit_rate - baseline).abs() > self.config.baseline_hit_rate_threshold
+                });
+                self.baseline_hit_rate = Some(hit_rate);
+                if unstable {
+                    return ControllerAction::Wait;
+                }
                 self.probe_target_segments = Some(target_segments);
                 self.state = ControllerState::AwaitingUpwardProbe;
                 return ControllerAction::Probe {
@@ -411,6 +428,10 @@ impl AdaptiveController {
             }
         }
 
+        // Both directions have already been tested, or the opposite
+        // direction is unavailable at a boundary. Refresh the baseline and
+        // let Backoff perform the next stability check before probing again.
+        self.baseline_hit_rate = Some(hit_rate);
         self.enter_plateau(observation.now);
         ControllerAction::Wait
     }
@@ -664,6 +685,46 @@ mod tests {
     }
 
     #[test]
+    fn rollback_refreshes_baseline_before_opposite_probe_when_unstable() {
+        let base = Instant::now();
+        let mut controller = AdaptiveController::new(config(), 8).unwrap();
+        controller.step(observation(base, 80, 8, true));
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(1), 80, 8, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Down,
+                target_segments: 6,
+            }
+        );
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(2), 60, 6, true)),
+            ControllerAction::Rollback { target_segments: 8 }
+        );
+
+        // The restored interval is far from the pre-probe baseline. Refresh
+        // the baseline, but do not start the upward fallback yet.
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(3), 60, 8, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.baseline_hit_rate(), Some(0.60));
+        assert_eq!(
+            controller.state(),
+            ControllerState::RollingBackDownwardProbe
+        );
+
+        // Once the refreshed baseline is stable, the opposite probe can be
+        // evaluated against the restored budget.
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(4), 61, 8, true)),
+            ControllerAction::Probe {
+                direction: ProbeDirection::Up,
+                target_segments: 10,
+            }
+        );
+    }
+
+    #[test]
     fn failed_upward_probe_rolls_back_then_accepts_downward_probe() {
         let base = Instant::now();
         let mut controller = AdaptiveController::new(config(), 1).unwrap();
@@ -744,16 +805,23 @@ mod tests {
             ControllerAction::Rollback { target_segments: 4 }
         );
         assert_eq!(
-            controller.step(observation(base + Duration::from_secs(5), 48, 4, true)),
+            controller.step(observation(base + Duration::from_secs(5), 30, 4, true)),
             ControllerAction::Wait
         );
-        assert_eq!(controller.baseline_hit_rate(), Some(0.48));
+        assert_eq!(controller.baseline_hit_rate(), Some(0.30));
         assert_eq!(controller.state(), ControllerState::Backoff);
         assert_eq!(controller.probe_size(), 4);
         assert_eq!(controller.probe_interval(), Duration::from_secs(2));
 
+        // The backoff stability gate handles the next interval; the plateau
+        // transition itself was not delayed by the unstable rollback sample.
         assert_eq!(
             controller.step(observation(base + Duration::from_secs(7), 50, 4, true)),
+            ControllerAction::Wait
+        );
+        assert_eq!(controller.baseline_hit_rate(), Some(0.50));
+        assert_eq!(
+            controller.step(observation(base + Duration::from_secs(9), 50, 4, true)),
             ControllerAction::Probe {
                 direction: ProbeDirection::Up,
                 target_segments: 8,
