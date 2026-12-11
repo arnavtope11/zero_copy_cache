@@ -851,6 +851,12 @@ where
         Ok(self.pinning_limit / self.segment_size)
     }
 
+    /// Returns the total number of ZCC-managed segments in the allocated KV
+    /// store, including segments that are not currently pinned.
+    pub fn total_segment_count(&self) -> usize {
+        self.segments.len()
+    }
+
     /// Returns the cache algorithm's current target budget in segments.
     pub fn target_segments(&self) -> usize {
         self.cache_builder
@@ -1163,6 +1169,7 @@ where
                 "actual_pinned_segments",
                 "target_segments",
                 "max_target_segments",
+                "total_store_segments",
                 "eligible_count",
                 "zero_copy_hit_count",
                 "zero_copy_miss_count",
@@ -1180,6 +1187,7 @@ where
         loop {
             self.update_pinned_list(&priv_info, start.elapsed(), &mut writer)?;
             if let Some(ref mut csv_writer) = memory_stats_writer {
+                let total_store_segments = self.total_segment_count();
                 let current_memory_stats = snapshot_copy_stats();
                 let interval_memory_stats =
                     current_memory_stats.delta_since(&previous_memory_stats);
@@ -1188,6 +1196,7 @@ where
                     self.actual_pinned_segment_count().to_string(),
                     self.target_segments().to_string(),
                     max_target_segments.to_string(),
+                    total_store_segments.to_string(),
                     interval_memory_stats.eligible_count.to_string(),
                     interval_memory_stats.zero_copy_hit_count.to_string(),
                     interval_memory_stats.zero_copy_miss_count.to_string(),
