@@ -10,27 +10,33 @@ use core_affinity::CoreId;
 use std::{
     collections::{HashMap, HashSet, LinkedList},
     hash::Hash,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     thread::sleep,
     time::Instant,
 };
 // Shared statistics are compiled independently of the optional logging feature.
-// Runtime collection is enabled when adaptive control or stats logging is enabled.
+// Detailed outcome collection is enabled when adaptive control or stats logging
+// is enabled; sampled fixed-budget runs also use the eligible counter as a
+// request-activity marker.
 use once_cell::sync::Lazy;
-pub static COPY_STATS: Lazy<Mutex<CopyStats>> = Lazy::new(|| {
-    let stats = CopyStats::default();
-    Mutex::new(stats)
-});
+pub static COPY_STATS: Lazy<CopyStats> = Lazy::new(CopyStats::default);
 
-#[derive(Debug, PartialEq, Eq, Clone, Default)]
+/// Lock-free cumulative request-path counters.
+///
+/// The controller and sampler consume snapshots, so request-path updates do
+/// not need a mutex or a reset between intervals.
+#[derive(Debug)]
 pub struct CopyStats {
-    eligible_count: usize,
-    lock_contention_count: usize,
-    pinning_transition_count: usize,
-    zero_copy_miss_count: usize,
-    zero_copy_hit_count: usize,
-    copied_count: usize,
-    unmanaged_count: usize,
+    eligible_count: AtomicUsize,
+    lock_contention_count: AtomicUsize,
+    pinning_transition_count: AtomicUsize,
+    zero_copy_miss_count: AtomicUsize,
+    zero_copy_hit_count: AtomicUsize,
+    copied_count: AtomicUsize,
+    unmanaged_count: AtomicUsize,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
@@ -69,67 +75,114 @@ impl CopyStatsSnapshot {
     }
 }
 
+impl Default for CopyStats {
+    fn default() -> Self {
+        Self {
+            eligible_count: AtomicUsize::new(0),
+            lock_contention_count: AtomicUsize::new(0),
+            pinning_transition_count: AtomicUsize::new(0),
+            zero_copy_miss_count: AtomicUsize::new(0),
+            zero_copy_hit_count: AtomicUsize::new(0),
+            copied_count: AtomicUsize::new(0),
+            unmanaged_count: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Clone for CopyStats {
+    fn clone(&self) -> Self {
+        Self::from_snapshot(self.snapshot())
+    }
+}
+
+impl PartialEq for CopyStats {
+    fn eq(&self, other: &Self) -> bool {
+        self.snapshot() == other.snapshot()
+    }
+}
+
+impl Eq for CopyStats {}
+
 impl CopyStats {
-    pub fn reset(&mut self) {
-        self.eligible_count = 0;
-        self.lock_contention_count = 0;
-        self.pinning_transition_count = 0;
-        self.zero_copy_miss_count = 0;
-        self.zero_copy_hit_count = 0;
-        self.copied_count = 0;
-        self.unmanaged_count = 0;
+    fn from_snapshot(snapshot: CopyStatsSnapshot) -> Self {
+        Self {
+            eligible_count: AtomicUsize::new(snapshot.eligible_count),
+            lock_contention_count: AtomicUsize::new(snapshot.lock_contention_count),
+            pinning_transition_count: AtomicUsize::new(snapshot.pinning_transition_count),
+            zero_copy_miss_count: AtomicUsize::new(snapshot.zero_copy_miss_count),
+            zero_copy_hit_count: AtomicUsize::new(snapshot.zero_copy_hit_count),
+            copied_count: AtomicUsize::new(snapshot.copied_count),
+            unmanaged_count: AtomicUsize::new(snapshot.unmanaged_count),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.eligible_count.store(0, Ordering::Relaxed);
+        self.lock_contention_count.store(0, Ordering::Relaxed);
+        self.pinning_transition_count.store(0, Ordering::Relaxed);
+        self.zero_copy_miss_count.store(0, Ordering::Relaxed);
+        self.zero_copy_hit_count.store(0, Ordering::Relaxed);
+        self.copied_count.store(0, Ordering::Relaxed);
+        self.unmanaged_count.store(0, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> CopyStatsSnapshot {
         CopyStatsSnapshot {
-            eligible_count: self.eligible_count,
-            zero_copy_hit_count: self.zero_copy_hit_count,
-            zero_copy_miss_count: self.zero_copy_miss_count,
-            copied_count: self.copied_count,
-            lock_contention_count: self.lock_contention_count,
-            pinning_transition_count: self.pinning_transition_count,
-            unmanaged_count: self.unmanaged_count,
+            eligible_count: self.eligible_count.load(Ordering::Relaxed),
+            zero_copy_hit_count: self.zero_copy_hit_count.load(Ordering::Relaxed),
+            zero_copy_miss_count: self.zero_copy_miss_count.load(Ordering::Relaxed),
+            copied_count: self.copied_count.load(Ordering::Relaxed),
+            lock_contention_count: self.lock_contention_count.load(Ordering::Relaxed),
+            pinning_transition_count: self.pinning_transition_count.load(Ordering::Relaxed),
+            unmanaged_count: self.unmanaged_count.load(Ordering::Relaxed),
         }
     }
 
-    pub fn snapshot_and_reset(&mut self) -> CopyStatsSnapshot {
-        let snapshot = self.snapshot();
-        self.reset();
-        snapshot
+    pub fn snapshot_and_reset(&self) -> CopyStatsSnapshot {
+        CopyStatsSnapshot {
+            eligible_count: self.eligible_count.swap(0, Ordering::Relaxed),
+            zero_copy_hit_count: self.zero_copy_hit_count.swap(0, Ordering::Relaxed),
+            zero_copy_miss_count: self.zero_copy_miss_count.swap(0, Ordering::Relaxed),
+            copied_count: self.copied_count.swap(0, Ordering::Relaxed),
+            lock_contention_count: self.lock_contention_count.swap(0, Ordering::Relaxed),
+            pinning_transition_count: self.pinning_transition_count.swap(0, Ordering::Relaxed),
+            unmanaged_count: self.unmanaged_count.swap(0, Ordering::Relaxed),
+        }
     }
 
-    pub fn eligible(&mut self) {
-        self.eligible_count += 1;
+    pub fn eligible(&self) {
+        self.eligible_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn lock_contention(&mut self) {
-        self.lock_contention_count += 1;
-        self.copied_count += 1;
+    pub fn lock_contention(&self) {
+        self.lock_contention_count.fetch_add(1, Ordering::Relaxed);
+        self.copied_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn pinning_transition(&mut self) {
-        self.pinning_transition_count += 1;
-        self.copied_count += 1;
+    pub fn pinning_transition(&self) {
+        self.pinning_transition_count
+            .fetch_add(1, Ordering::Relaxed);
+        self.copied_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn zero_copy_miss(&mut self) {
-        self.zero_copy_miss_count += 1;
-        self.copied_count += 1;
+    pub fn zero_copy_miss(&self) {
+        self.zero_copy_miss_count.fetch_add(1, Ordering::Relaxed);
+        self.copied_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn zero_copy_hit(&mut self) {
-        self.zero_copy_hit_count += 1;
+    pub fn zero_copy_hit(&self) {
+        self.zero_copy_hit_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn unmanaged(&mut self) {
-        self.unmanaged_count += 1;
-        self.copied_count += 1;
+    pub fn unmanaged(&self) {
+        self.unmanaged_count.fetch_add(1, Ordering::Relaxed);
+        self.copied_count.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// Take a cumulative copy of the current counters without resetting them.
 pub fn snapshot_copy_stats() -> CopyStatsSnapshot {
-    COPY_STATS.lock().expect("copy stats poisoned").snapshot()
+    COPY_STATS.snapshot()
 }
 
 /// Explicitly reset the current counters and return the values that were reset.
@@ -138,10 +191,7 @@ pub fn snapshot_copy_stats() -> CopyStatsSnapshot {
 /// `CopyStatsSnapshot::delta_since()` so logging and adaptive control can use
 /// independent intervals without competing over a reset.
 pub fn take_copy_stats_snapshot() -> CopyStatsSnapshot {
-    COPY_STATS
-        .lock()
-        .expect("copy stats poisoned")
-        .snapshot_and_reset()
+    COPY_STATS.snapshot_and_reset()
 }
 
 pub const PIN_UNPIN_CORE: usize = 3;
@@ -1439,9 +1489,11 @@ where
         if self.no_alg() {
             return self.get_io_info_no_alg(buf);
         }
-        if self.collect_stats {
-            let mut copy_stats = COPY_STATS.lock().unwrap();
-            copy_stats.eligible();
+        // The eligible counter is also the sampler's request-activity marker.
+        // Keep it enabled for sampled fixed-budget runs even when detailed
+        // hit/miss statistics are disabled.
+        if self.collect_stats || self.record_pinned_memory_stats.is_some() {
+            COPY_STATS.eligible();
         }
         match self.get_segment_id(buf) {
             Some(segment_id) => {
@@ -1463,8 +1515,7 @@ where
                                 // Checking for pinned segment
                                 if mutex.2 {
                                     if self.collect_stats {
-                                        let mut copy_stats = COPY_STATS.lock().unwrap();
-                                        copy_stats.pinning_transition();
+                                        COPY_STATS.pinning_transition();
                                     }
                                     return Ok(None);
                                 }
@@ -1476,8 +1527,7 @@ where
                                 let slab_id = segment_id.0;
 
                                 if self.collect_stats {
-                                    let mut copy_stats = COPY_STATS.lock().unwrap();
-                                    copy_stats.zero_copy_hit();
+                                    COPY_STATS.zero_copy_hit();
                                 }
 
                                 return Ok(Some((slab_id, mutex.0.get_io_info())));
@@ -1485,8 +1535,7 @@ where
                                 tracing::debug!("Segment {:?} not pinned", segment_id);
 
                                 if self.collect_stats {
-                                    let mut copy_stats = COPY_STATS.lock().unwrap();
-                                    copy_stats.zero_copy_miss();
+                                    COPY_STATS.zero_copy_miss();
                                 }
 
                                 // not pinned
@@ -1496,8 +1545,7 @@ where
                             tracing::debug!("Not able to get lock for segment {:?}", segment_id);
 
                             if self.collect_stats {
-                                let mut copy_stats = COPY_STATS.lock().unwrap();
-                                copy_stats.lock_contention();
+                                COPY_STATS.lock_contention();
                             }
                             // someone else has lock
                             return Ok(None);
@@ -1507,8 +1555,7 @@ where
                         // memory not managed by us
                         tracing::info!("Memory not managed by us");
                         if self.collect_stats {
-                            let mut copy_stats = COPY_STATS.lock().unwrap();
-                            copy_stats.unmanaged();
+                            COPY_STATS.unmanaged();
                         }
                         return Ok(None);
                     }
@@ -1516,8 +1563,7 @@ where
             }
             None => {
                 if self.collect_stats {
-                    let mut copy_stats = COPY_STATS.lock().unwrap();
-                    copy_stats.unmanaged();
+                    COPY_STATS.unmanaged();
                 }
                 return Ok(None);
             }
