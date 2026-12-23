@@ -4,6 +4,8 @@ Zero Copy Cache (ZCC) manages pinned, NIC-registered memory segments for Cornfla
 
 ## Adaptive Pinning Control Loop
 
+The following sections describe the design of the adaptive pinning controller. To read about the system in more detail, you can read the report [here](https://github.com/arnavtope11/zcc-graph-scripts/blob/main/report/main.pdf).
+
 ### 1. Objective and scope
 
 The adaptive controller adjusts ZCC's pinning budget online to trade pinned memory for zero-copy coverage. Its control signal is the server-side zero-copy reference hit rate measured over completed intervals; client-side latency is used as an evaluation metric rather than a controller input.
